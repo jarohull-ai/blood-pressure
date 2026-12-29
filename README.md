@@ -1,6 +1,8 @@
 # blood-pressure
 
+[![CI](https://github.com/jarohull-ai/blood-pressure/actions/workflows/ci.yml/badge.svg)](https://github.com/jarohull-ai/blood-pressure/actions/workflows/ci.yml)
 [![Blood](https://img.shields.io/badge/Built%20for-Blood%20v0.0.26-c41e3a?style=flat-square)](https://github.com/anomalyco/blood)
+[![Pure Blood](https://img.shields.io/badge/Pure%20Blood-0%20FFI-16a34a?style=flat-square)](blood_pressure/package.blood)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Status](https://img.shields.io/badge/status-experimental%20pre--alpha-orange?style=flat-square)](#limitations--honest-boundaries)
 
