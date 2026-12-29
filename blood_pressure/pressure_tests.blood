@@ -1,0 +1,214 @@
+namespace blood_pressure.tests
+
+test "1. package omitting caps is reported as unrestricted (all 10 caps), never caps: []" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.write_text("/proj/package.blood", "Package {\n    name: \"loose_app\"\n}\n")?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/proj")?
+        assert r.packages.len() == 1
+        assert r.packages[0].name == "loose_app"
+        assert r.packages[0].declared_caps_omitted
+        assert r.packages[0].effective_caps.len() == 10
+        assert r.pressure.unrestricted_packages == 1
+        assert r.pressure.effective_cap_count == 10
+        assert r.pressure.total_pressure == 40 // 1*20 + 10*2
+
+        let text: str = blood_pressure.render_text(r)
+        assert text.contains("UNRESTRICTED")
+        assert text.contains("NOT a code security audit")
+    }
+}
+
+test "2. package with explicit caps: [] has zero effective caps and zero pressure" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pure")?
+        std.sys.write_text("/pure/package.blood", "Package {\n    name: \"pure_lib\"\n    caps: []\n}\n")?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/pure")?
+        assert r.packages.len() == 1
+        assert !r.packages[0].declared_caps_omitted
+        assert r.packages[0].effective_caps.is_empty()
+        assert r.pressure.unrestricted_packages == 0
+        assert r.pressure.effective_cap_count == 0
+        assert r.pressure.total_pressure == 0
+    }
+}
+
+test "3. dependency restricted by Dep.caps narrows effective caps with via path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws")?
+        std.sys.write_text(
+            "/ws/package.blood",
+            "Package {\n    name: \"app\"\n    caps: [.Clock]\n    deps: [\n        Dep { name: \"http\", source: .Blood, caps: [.Clock] }\n    ]\n}\n",
+        )?
+        std.sys.write_text(
+            "/ws/package.lock",
+            "PackageLock {\n    schema_version: 1\n    deps: [\n        LockedDep { name: \"http\", caps: [.Clock, .Fs, .Net] }\n    ]\n}\n",
+        )?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/ws")?
+        assert r.has_lockfile
+        assert r.packages.len() == 2
+        assert r.packages[1].name == "http"
+        assert r.packages[1].declared_caps.len() == 3
+        assert r.packages[1].effective_caps.len() == 1
+        assert r.packages[1].effective_caps[0] is .Clock
+        assert r.packages[1].cap_via.len() == 1
+        assert r.packages[1].cap_via[0].via == "app -> http (Dep.caps)"
+    }
+}
+
+test "4. transitive Grant through via records provenance and increments transitive_grants" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/grant_ws/app")?
+        std.sys.write_text(
+            "/grant_ws/workspace.blood",
+            "Workspace {\n    members: [\"app\"]\n    grants: [\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n    ]\n}\n",
+        )?
+        std.sys.write_text(
+            "/grant_ws/app/package.blood",
+            "Package {\n    name: \"app\"\n    caps: [.Fs, .Net]\n    deps: [\n        Dep { name: \"http\", source: .Blood, caps: [.Fs, .Net] }\n    ]\n}\n",
+        )?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/grant_ws")?
+        assert r.has_workspace
+        assert r.pressure.transitive_grants == 1
+        let found: bool = false
+        for p in r.packages {
+            if p.name == "tls.io" {
+                found = true
+                assert p.effective_caps.len() == 2
+                assert p.cap_via[0].via == "grant: http -> tls.io"
+            }
+        }
+        assert found
+    }
+}
+
+test "5. allow_ffi and allow_callbacks are tracked on both own ffi block and deps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ffi_ws")?
+        std.sys.write_text(
+            "/ffi_ws/package.blood",
+            "Package {\n    name: \"host_app\"\n    caps: [.Fs]\n    ffi: Ffi { symbols: [\"my_c_fn\"] }\n    deps: [\n        Dep { name: \"native_dep\", source: .Blood, allow_ffi: true, allow_callbacks: [\"on_tick\"] }\n    ]\n}\n",
+        )?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/ffi_ws")?
+        assert r.packages.len() == 2
+        assert r.packages[0].allow_ffi
+        assert r.packages[1].name == "native_dep"
+        assert r.packages[1].allow_ffi
+        assert r.packages[1].allow_callbacks == ["on_tick"]
+        assert r.pressure.ffi_packages == 2
+        assert r.pressure.callback_count == 1
+    }
+}
+
+test "6. test_caps different from caps are reported separately and counted in test_only_caps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tcap")?
+        std.sys.write_text(
+            "/tcap/package.blood",
+            "Package {\n    name: \"core_lib\"\n    caps: []\n    test_caps: [.Clock, .Fs]\n}\n",
+        )?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/tcap")?
+        assert r.packages.len() == 1
+        assert !r.packages[0].declared_caps_omitted
+        assert r.packages[0].effective_caps.is_empty()
+        assert r.packages[0].test_caps.len() == 2
+        assert r.pressure.effective_cap_count == 0
+        assert r.pressure.test_only_caps == 2
+        assert r.pressure.total_pressure == 2
+    }
+}
+
+test "7. statement verification passes on exact match and fails non-zero on drift" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/ver")?
+        std.sys.write_text("/ver/package.blood", "Package {\n    name: \"svc\"\n    caps: [.Clock]\n}\n")?
+
+        let r1: blood_pressure.PressureReport = blood_pressure.analyze_dir("/ver")?
+        let stmt_json: str = blood_pressure.render_json(r1)
+        assert stmt_json.contains("\"signature\":null")
+        std.sys.write_text("/ver/statement.json", stmt_json)?
+
+        // Exact match -> 0 diffs and exit code 0
+        let diffs_ok: Vec<str> = blood_pressure.verify_statement(stmt_json, r1)
+        assert diffs_ok.is_empty()
+        let rc_ok: u8 = blood_pressure.run_cli(["verify", "/ver/statement.json", "/ver"])?
+        assert rc_ok == 0u8
+
+        // Mutate manifest to add .Net -> statement mismatch -> non-empty diffs and exit code 1
+        std.sys.write_text("/ver/package.blood", "Package {\n    name: \"svc\"\n    caps: [.Clock, .Net]\n}\n")?
+        let r2: blood_pressure.PressureReport = blood_pressure.analyze_dir("/ver")?
+        let diffs_bad: Vec<str> = blood_pressure.verify_statement(stmt_json, r2)
+        assert !diffs_bad.is_empty()
+        let rc_bad: u8 = blood_pressure.run_cli(["verify", "/ver/statement.json", "/ver"])?
+        assert rc_bad != 0u8
+    }
+}
+
+test "8. workspace glob pkg/* finds 1-level members and skips hidden, target, no-manifest, and nested dirs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g1/pkg/alpha")?
+        std.sys.Fs.make_dir_all("/g1/pkg/beta")?
+        std.sys.Fs.make_dir_all("/g1/pkg/empty_dir")?
+        std.sys.Fs.make_dir_all("/g1/pkg/.hidden_pkg")?
+        std.sys.Fs.make_dir_all("/g1/pkg/target")?
+        std.sys.Fs.make_dir_all("/g1/pkg/alpha/nested")?
+
+        std.sys.write_text("/g1/workspace.blood", "Workspace { members: [\"pkg/*\"] }\n")?
+        std.sys.write_text("/g1/pkg/alpha/package.blood", "Package { name: \"alpha\", caps: [] }\n")?
+        std.sys.write_text("/g1/pkg/beta/package.blood", "Package { name: \"beta\", caps: [.Clock] }\n")?
+        std.sys.write_text("/g1/pkg/.hidden_pkg/package.blood", "Package { name: \"hidden_pkg\" }\n")?
+        std.sys.write_text("/g1/pkg/target/package.blood", "Package { name: \"target_pkg\" }\n")?
+        std.sys.write_text("/g1/pkg/alpha/nested/package.blood", "Package { name: \"nested_pkg\", caps: [.Net] }\n")?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/g1")?
+        assert r.packages.len() == 2
+        assert r.packages[0].name == "alpha"
+        assert r.packages[1].name == "beta"
+        assert r.pressure.unrestricted_packages == 0
+        assert r.pressure.effective_cap_count == 1
+    }
+}
+
+test "9. workspace glob pkg/** finds nested members recursively and skips hidden and build artifacts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g2/pkg/ui/tokens")?
+        std.sys.Fs.make_dir_all("/g2/pkg/ui/.cache_pkg")?
+        std.sys.Fs.make_dir_all("/g2/pkg/ui/target/sub")?
+        std.sys.Fs.make_dir_all("/g2/pkg/docs_only")?
+
+        std.sys.write_text("/g2/workspace.blood", "Workspace { members: [\"pkg/**\"] }\n")?
+        std.sys.write_text("/g2/pkg/ui/package.blood", "Package { name: \"ui\", caps: [] }\n")?
+        std.sys.write_text("/g2/pkg/ui/tokens/package.blood", "Package { name: \"ui.tokens\", caps: [] }\n")?
+        std.sys.write_text("/g2/pkg/ui/.cache_pkg/package.blood", "Package { name: \"cache_pkg\" }\n")?
+        std.sys.write_text("/g2/pkg/ui/target/sub/package.blood", "Package { name: \"target_sub\" }\n")?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/g2")?
+        assert r.packages.len() == 2
+        assert r.packages[0].name == "ui"
+        assert r.packages[1].name == "ui.tokens"
+        assert r.pressure.total_pressure == 0
+    }
+}
+
+test "10. explicit workspace member paths work alongside globs without duplicates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g3/app")?
+        std.sys.Fs.make_dir_all("/g3/pkg/core")?
+
+        std.sys.write_text("/g3/workspace.blood", "Workspace { members: [\"app\", \"pkg/*\", \"pkg/core\"] }\n")?
+        std.sys.write_text("/g3/app/package.blood", "Package { name: \"app\", caps: [.Stdio] }\n")?
+        std.sys.write_text("/g3/pkg/core/package.blood", "Package { name: \"core\", caps: [] }\n")?
+
+        let r: blood_pressure.PressureReport = blood_pressure.analyze_dir("/g3")?
+        assert r.packages.len() == 2
+        assert r.packages[0].name == "app"
+        assert r.packages[1].name == "core"
+        assert r.pressure.effective_cap_count == 1
+    }
+}

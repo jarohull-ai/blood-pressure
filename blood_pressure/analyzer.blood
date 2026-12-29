@@ -1,0 +1,421 @@
+namespace blood_pressure
+
+priv const W_UNRESTRICTED: u64 = 20
+priv const W_FFI: u64 = 15
+priv const W_CALLBACK: u64 = 5
+priv const W_TRANSITIVE_GRANT: u64 = 4
+priv const W_EFFECTIVE_CAP: u64 = 2
+priv const W_TEST_ONLY_CAP: u64 = 1
+
+priv fn push_unique_cap(mut dst: Vec<Cap>, c: Cap) {
+    if !dst.contains(c) { dst.push(c) }
+}
+
+priv fn push_unique_str(mut dst: Vec<str>, s: str) {
+    if !dst.contains(s) { dst.push(s.clone()) }
+}
+
+priv fn push_unique_prov(mut dst: Vec<CapProvenance>, cap: Cap, via: str) {
+    let entry: CapProvenance = CapProvenance { cap, via: via.clone() }
+    if !dst.contains(entry) { dst.push(move entry) }
+}
+
+priv fn find_report_idx(reports: [PackageReport], name: str) -> Option<u64> {
+    for i in 0..reports.len() {
+        if reports[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_manifest(manifests: [PackageManifest], name: str) -> Option<u64> {
+    for i in 0..manifests.len() {
+        if manifests[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Core pure analyzer over parsed workspace, local packages, and optional lockfile entries.
+pub fn analyze_manifests(
+    root: str,
+    ws: Option<WorkspaceManifest>,
+    local_pkgs: Vec<PackageManifest>,
+    locked_pkgs: Vec<PackageManifest>,
+) -> PressureReport {
+    let reports: Vec<PackageReport> = []
+    let has_workspace: bool = ws is .Some(_)
+    let has_lockfile: bool = !locked_pkgs.is_empty()
+
+    // 1. Seed reports from local packages (workspace members or standalone root).
+    for pkg in local_pkgs {
+        let omitted: bool = !pkg.has_caps
+        let eff: Vec<Cap> = []
+        let prov: Vec<CapProvenance> = []
+        if omitted {
+            for c in all_caps() {
+                eff.push(c)
+                prov.push(CapProvenance { cap: c, via: "self (caps omitted -> unrestricted)" })
+            }
+        } else {
+            for c in pkg.declared_caps {
+                push_unique_cap(mut eff, c)
+                push_unique_prov(mut prov, c, "self")
+            }
+        }
+        let ffi_via: Vec<str> = []
+        if pkg.has_own_ffi {
+            ffi_via.push("self (ffi block)")
+        }
+        reports.push(PackageReport {
+            name: pkg.name.clone(),
+            origin: "local:${pkg.rel_path}",
+            declared_caps_omitted: omitted,
+            declared_caps: pkg.declared_caps.clone(),
+            test_caps: pkg.test_caps.clone(),
+            effective_caps: eff,
+            cap_via: prov,
+            allow_ffi: pkg.has_own_ffi,
+            ffi_via,
+            allow_callbacks: [],
+            callback_via: [],
+        })
+    }
+
+    // 2. Apply direct `Dep` edges (including `Dep.caps`, `allow_ffi`, `allow_callbacks`).
+    for pkg in local_pkgs {
+        for dep in pkg.deps {
+            if dep.is_test_dep {
+                continue
+            }
+            let edge_via: str = "${pkg.name} -> ${dep.name}"
+            match find_report_idx(reports, dep.name) {
+                .Some(idx) => {
+                    // Local workspace member referenced as a dependency.
+                    // Per Blood v0.0.26: if the member omits `caps`, it remains unrestricted
+                    // even if `Dep.caps` is `[]`; otherwise record Dep.caps narrowing provenance.
+                    if !reports[idx].declared_caps_omitted && dep.has_caps {
+                        let narrowed: Vec<Cap> = []
+                        let new_prov: Vec<CapProvenance> = []
+                        for c in reports[idx].declared_caps {
+                            if dep.caps.contains(c) {
+                                push_unique_cap(mut narrowed, c)
+                                push_unique_prov(mut new_prov, c, "${edge_via} (Dep.caps)")
+                            }
+                        }
+                        reports[idx].effective_caps = narrowed
+                        reports[idx].cap_via = new_prov
+                    }
+                    if dep.allow_ffi {
+                        reports[idx].allow_ffi = true
+                        push_unique_str(mut reports[idx].ffi_via, "${edge_via} (Dep.allow_ffi)")
+                    }
+                    for cb in dep.allow_callbacks {
+                        push_unique_str(mut reports[idx].allow_callbacks, cb)
+                        push_unique_str(mut reports[idx].callback_via, "${cb} via ${edge_via}")
+                    }
+                }
+                .None => {
+                    // External / locked dependency: effective caps = intersection with lockfile (or Dep.caps).
+                    let locked_caps: Vec<Cap> = []
+                    let locked_ffi: bool = false
+                    let origin: str = "external"
+                    if find_manifest(locked_pkgs, dep.name) is .Some(lidx) {
+                        origin = "locked:package.lock"
+                        for c in locked_pkgs[lidx].declared_caps {
+                            push_unique_cap(mut locked_caps, c)
+                        }
+                        locked_ffi = locked_pkgs[lidx].has_own_ffi
+                    }
+                    let eff: Vec<Cap> = []
+                    let prov: Vec<CapProvenance> = []
+                    if dep.has_caps {
+                        for c in dep.caps {
+                            if locked_caps.is_empty() || locked_caps.contains(c) {
+                                push_unique_cap(mut eff, c)
+                                push_unique_prov(mut prov, c, "${edge_via} (Dep.caps)")
+                            }
+                        }
+                    }
+                    let ffi_via: Vec<str> = []
+                    let ffi_on: bool = dep.allow_ffi || locked_ffi
+                    if dep.allow_ffi {
+                        ffi_via.push("${edge_via} (Dep.allow_ffi)")
+                    }
+                    if locked_ffi {
+                        ffi_via.push("package.lock (allow_ffi)")
+                    }
+                    let cb_via: Vec<str> = []
+                    for cb in dep.allow_callbacks {
+                        cb_via.push("${cb} via ${edge_via}")
+                    }
+                    reports.push(PackageReport {
+                        name: dep.name.clone(),
+                        origin,
+                        declared_caps_omitted: false,
+                        declared_caps: locked_caps,
+                        test_caps: [],
+                        effective_caps: eff,
+                        cap_via: prov,
+                        allow_ffi: ffi_on,
+                        ffi_via,
+                        allow_callbacks: dep.allow_callbacks.clone(),
+                        callback_via: cb_via,
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Collect all `Grant`s (from workspace.blood + standalone/local packages).
+    let all_grants: Vec<GrantSpec> = []
+    if ws is .Some(w) {
+        for g in w.grants { all_grants.push(g.clone()) }
+    }
+    for pkg in local_pkgs {
+        for g in pkg.grants { all_grants.push(g.clone()) }
+    }
+
+    let transitive_grants: u64 = 0
+    for g in all_grants {
+        if g.via.is_empty() { continue }
+        transitive_grants += 1
+        let target: str = g.via[g.via.len() - 1].clone()
+        let via_str: str = "grant: ${std.text.join(g.via, " -> ")}"
+        match find_report_idx(reports, target) {
+            .Some(idx) => {
+                for c in g.caps {
+                    push_unique_cap(mut reports[idx].effective_caps, c)
+                    push_unique_prov(mut reports[idx].cap_via, c, via_str)
+                }
+                if g.allow_ffi {
+                    reports[idx].allow_ffi = true
+                    push_unique_str(mut reports[idx].ffi_via, via_str)
+                }
+                for cb in g.allow_callbacks {
+                    push_unique_str(mut reports[idx].allow_callbacks, cb)
+                    push_unique_str(mut reports[idx].callback_via, "${cb} via ${via_str}")
+                }
+            }
+            .None => {
+                let eff: Vec<Cap> = []
+                let prov: Vec<CapProvenance> = []
+                for c in g.caps {
+                    push_unique_cap(mut eff, c)
+                    push_unique_prov(mut prov, c, via_str)
+                }
+                let ffi_via: Vec<str> = []
+                if g.allow_ffi { ffi_via.push(via_str.clone()) }
+                let cb_via: Vec<str> = []
+                for cb in g.allow_callbacks { cb_via.push("${cb} via ${via_str}") }
+                reports.push(PackageReport {
+                    name: target,
+                    origin: "transitive:grant",
+                    declared_caps_omitted: false,
+                    declared_caps: [],
+                    test_caps: [],
+                    effective_caps: eff,
+                    cap_via: prov,
+                    allow_ffi: g.allow_ffi,
+                    ffi_via,
+                    allow_callbacks: g.allow_callbacks.clone(),
+                    callback_via: cb_via,
+                })
+            }
+        }
+    }
+
+    // 4. Compute transparent capability pressure breakdown.
+    let unrestricted_packages: u64 = 0
+    let effective_cap_count: u64 = 0
+    let ffi_packages: u64 = 0
+    let callback_count: u64 = 0
+    let test_only_caps: u64 = 0
+
+    for rep in reports {
+        if rep.declared_caps_omitted { unrestricted_packages += 1 }
+        effective_cap_count += rep.effective_caps.len()
+        if rep.allow_ffi { ffi_packages += 1 }
+        callback_count += rep.allow_callbacks.len()
+        for tc in rep.test_caps {
+            if !rep.effective_caps.contains(tc) {
+                test_only_caps += 1
+            }
+        }
+    }
+
+    let unrestricted_weight: u64 = unrestricted_packages * W_UNRESTRICTED
+    let effective_cap_weight: u64 = effective_cap_count * W_EFFECTIVE_CAP
+    let ffi_weight: u64 = ffi_packages * W_FFI
+    let callback_weight: u64 = callback_count * W_CALLBACK
+    let transitive_grant_weight: u64 = transitive_grants * W_TRANSITIVE_GRANT
+    let test_only_cap_weight: u64 = test_only_caps * W_TEST_ONLY_CAP
+    let total_pressure: u64 = unrestricted_weight
+        + effective_cap_weight
+        + ffi_weight
+        + callback_weight
+        + transitive_grant_weight
+        + test_only_cap_weight
+
+    let pressure: PressureBreakdown = PressureBreakdown {
+        total_pressure,
+        unrestricted_packages,
+        unrestricted_weight,
+        effective_cap_count,
+        effective_cap_weight,
+        ffi_packages,
+        ffi_weight,
+        callback_count,
+        callback_weight,
+        transitive_grants,
+        transitive_grant_weight,
+        test_only_caps,
+        test_only_cap_weight,
+    }
+
+    PressureReport {
+        schema_version: 1,
+        root: root.clone(),
+        has_workspace,
+        has_lockfile,
+        packages: reports,
+        pressure,
+    }
+}
+
+priv fn is_skipped_dir_name(name: str) -> bool {
+    name.starts_with(".")
+        || name == "target"
+        || name == "node_modules"
+        || name == "build"
+        || name == "dist"
+        || name == "out"
+}
+
+priv fn list_sorted_subdirs(full_dir: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if !std.sys.Fs.exists(full_dir)? {
+        return []
+    }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(full_dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if (e.kind is std.sys.FileKind.Dir) && !e.hidden && !is_skipped_dir_name(e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn join_rel(parent: str, child: str) -> str {
+    if parent.is_empty() || parent == "." {
+        child.clone()
+    } else {
+        "${parent}/${child}"
+    }
+}
+
+/// Expands a `workspace.blood` member entry:
+/// - `dir/**`: recursively walks subdirectories (skipping hidden & build-artifact dirs)
+///   and collects every directory containing `package.blood`.
+/// - `dir/*`: inspects immediate child subdirectories (1 level only) containing `package.blood`.
+/// - explicit path: kept verbatim.
+pub fn expand_member_pattern(root: str, pattern: str, mut out: Vec<str>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if pattern == "**" || pattern.ends_with("/**") {
+        let base_rel: str = if pattern == "**" { "" } else { pattern[0..pattern.len() - 3].clone() }
+        let queue: Vec<str> = [base_rel]
+        let head: u64 = 0
+        while head < queue.len() {
+            let cur_rel: str = queue[head].clone()
+            head += 1
+            let subdirs: Vec<str> = if cur_rel.is_empty() {
+                list_sorted_subdirs(root)?
+            } else {
+                list_sorted_subdirs(std.path.join(root, cur_rel))?
+            }
+            for name in subdirs {
+                let child_rel: str = join_rel(cur_rel, name)
+                let manifest: str = std.path.join(std.path.join(root, child_rel), "package.blood")
+                if std.sys.Fs.exists(manifest)? {
+                    push_unique_str(mut out, child_rel)
+                }
+                queue.push(child_rel)
+            }
+        }
+        return
+    }
+
+    if pattern == "*" || pattern.ends_with("/*") {
+        let base_rel: str = if pattern == "*" { "" } else { pattern[0..pattern.len() - 2].clone() }
+        let full_dir: str = if base_rel.is_empty() { root.clone() } else { std.path.join(root, base_rel) }
+        let subdirs: Vec<str> = list_sorted_subdirs(full_dir)?
+        for name in subdirs {
+            let child_rel: str = join_rel(base_rel, name)
+            let manifest: str = std.path.join(std.path.join(root, child_rel), "package.blood")
+            if std.sys.Fs.exists(manifest)? {
+                push_unique_str(mut out, child_rel)
+            }
+        }
+        return
+    }
+
+    push_unique_str(mut out, pattern)
+}
+
+/// Reads `workspace.blood`, `package.blood` manifests, and optional `package.lock`
+/// from `root` on `std.sys.Fs` and runs `analyze_manifests`.
+pub fn analyze_dir(root: str) -> PressureReport
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let ws_path: str = std.path.join(root, "workspace.blood")
+    let pkg_path: str = std.path.join(root, "package.blood")
+    let lock_path: str = std.path.join(root, "package.lock")
+
+    let ws_opt: Option<WorkspaceManifest> = if std.sys.Fs.exists(ws_path)? {
+        let ws_src: str = std.sys.Fs.read_text(ws_path)?
+        .Some(parse_workspace_manifest(ws_src)?)
+    } else {
+        .None
+    }
+
+    let locked_pkgs: Vec<PackageManifest> = if std.sys.Fs.exists(lock_path)? {
+        let lock_src: str = std.sys.Fs.read_text(lock_path)?
+        parse_package_lock(lock_src)?
+    } else {
+        []
+    }
+
+    let local_pkgs: Vec<PackageManifest> = []
+    match ws_opt {
+        .Some(ws) => {
+            let expanded_members: Vec<str> = []
+            for pattern in ws.members {
+                expand_member_pattern(root, pattern, mut expanded_members)?
+            }
+            for member in expanded_members {
+                let m_pkg: str = std.path.join(std.path.join(root, member), "package.blood")
+                if std.sys.Fs.exists(m_pkg)? {
+                    let src: str = std.sys.Fs.read_text(m_pkg)?
+                    local_pkgs.push(parse_package_manifest(src, member)?)
+                }
+            }
+        }
+        .None => {
+            if std.sys.Fs.exists(pkg_path)? {
+                let src: str = std.sys.Fs.read_text(pkg_path)?
+                local_pkgs.push(parse_package_manifest(src, ".")?)
+            }
+        }
+    }
+
+    analyze_manifests(root, ws_opt, local_pkgs, locked_pkgs)
+}

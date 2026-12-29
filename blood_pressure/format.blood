@@ -1,0 +1,189 @@
+namespace blood_pressure
+
+priv fn caps_to_csv(caps: [Cap]) -> str {
+    if caps.is_empty() { return "[]" }
+    let names: Vec<str> = []
+    for c in caps { names.push(".${cap_name(c)}") }
+    "[${std.text.join(names, ", ")}]"
+}
+
+priv fn json_escape(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let ch: u8 = s.byte(i)
+        if ch == '"' { b.push_str("\\\"") }
+        else if ch == '\\' { b.push_str("\\\\") }
+        else if ch == '\n' { b.push_str("\\n") }
+        else if ch == '\r' { b.push_str("\\r") }
+        else if ch == '\t' { b.push_str("\\t") }
+        else { b.push_byte(ch) }
+    }
+    b.push_byte('"')
+    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn json_cap_array(caps: [Cap]) -> str {
+    let parts: Vec<str> = []
+    for c in caps { parts.push(json_escape(cap_name(c))) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn json_str_array(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for s in items { parts.push(json_escape(s)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// Human-readable report with full per-package provenance and transparent pressure breakdown.
+pub fn render_text(r: PressureReport) -> str {
+    let lines: Vec<str> = []
+    lines.push("Blood Pressure — Capability Pressure Report (schema v${r.schema_version})")
+    lines.push("Root: ${r.root}  workspace=${r.has_workspace}  lockfile=${r.has_lockfile}")
+    lines.push("")
+
+    for p in r.packages {
+        let decl: str = if p.declared_caps_omitted {
+            "UNRESTRICTED (caps omitted -> all 10 host caps)"
+        } else {
+            caps_to_csv(p.declared_caps)
+        }
+        lines.push("Package: ${p.name} (${p.origin})")
+        lines.push("  declared_caps:   ${decl}")
+        lines.push("  test_caps:       ${caps_to_csv(p.test_caps)}")
+        lines.push("  effective_caps:  ${caps_to_csv(p.effective_caps)}")
+        if !p.cap_via.is_empty() {
+            for pv in p.cap_via {
+                lines.push("    - .${cap_name(pv.cap)} via ${pv.via}")
+            }
+        }
+        lines.push("  allow_ffi:       ${p.allow_ffi}")
+        if !p.ffi_via.is_empty() {
+            lines.push("    ffi_via:       ${std.text.join(p.ffi_via, "; ")}")
+        }
+        lines.push("  allow_callbacks: ${std.text.join(p.allow_callbacks, ", ")}")
+        if !p.callback_via.is_empty() {
+            lines.push("    callback_via:  ${std.text.join(p.callback_via, "; ")}")
+        }
+        lines.push("")
+    }
+
+    let pr: view PressureBreakdown = r.pressure
+    lines.push("Capability Pressure Index: ${pr.total_pressure}")
+    lines.push("  (Measurement of host capability surface — NOT a code security audit)")
+    lines.push("  - unrestricted packages (omitted caps): ${pr.unrestricted_packages} x 20 = ${pr.unrestricted_weight}")
+    lines.push("  - FFI-enabled packages:                 ${pr.ffi_packages} x 15 = ${pr.ffi_weight}")
+    lines.push("  - native callbacks allowed:             ${pr.callback_count} x 5 = ${pr.callback_weight}")
+    lines.push("  - transitive grants:                    ${pr.transitive_grants} x 4 = ${pr.transitive_grant_weight}")
+    lines.push("  - effective host capabilities:          ${pr.effective_cap_count} x 2 = ${pr.effective_cap_weight}")
+    lines.push("  - test-only extra capabilities:         ${pr.test_only_caps} x 1 = ${pr.test_only_cap_weight}")
+    std.text.join(lines, "\n")
+}
+
+/// Deterministic JSON statement with a reserved `"signature": null` field (unsigned in v1).
+pub fn render_json(r: PressureReport) -> str {
+    let pkg_objs: Vec<str> = []
+    for p in r.packages {
+        let via_objs: Vec<str> = []
+        for pv in p.cap_via {
+            via_objs.push("{\"cap\":${json_escape(cap_name(pv.cap))},\"via\":${json_escape(pv.via)}}")
+        }
+        let decl_json: str = if p.declared_caps_omitted {
+            "null"
+        } else {
+            json_cap_array(p.declared_caps)
+        }
+        let obj: str = "{\"name\":${json_escape(p.name)},\"origin\":${json_escape(p.origin)},\"declared_caps_omitted\":${p.declared_caps_omitted},\"declared_caps\":${decl_json},\"test_caps\":${json_cap_array(p.test_caps)},\"effective_caps\":${json_cap_array(p.effective_caps)},\"cap_via\":[${std.text.join(via_objs, ",")}],\"allow_ffi\":${p.allow_ffi},\"ffi_via\":${json_str_array(p.ffi_via)},\"allow_callbacks\":${json_str_array(p.allow_callbacks)},\"callback_via\":${json_str_array(p.callback_via)}}"
+        pkg_objs.push(move obj)
+    }
+
+    let pr: view PressureBreakdown = r.pressure
+    let pressure_json: str = "{\"total_pressure\":${pr.total_pressure},\"note\":\"capability_pressure_not_security_audit\",\"components\":{\"unrestricted_packages\":{\"count\":${pr.unrestricted_packages},\"weight\":${pr.unrestricted_weight}},\"ffi_packages\":{\"count\":${pr.ffi_packages},\"weight\":${pr.ffi_weight}},\"callbacks\":{\"count\":${pr.callback_count},\"weight\":${pr.callback_weight}},\"transitive_grants\":{\"count\":${pr.transitive_grants},\"weight\":${pr.transitive_grant_weight}},\"effective_caps\":{\"count\":${pr.effective_cap_count},\"weight\":${pr.effective_cap_weight}},\"test_only_caps\":{\"count\":${pr.test_only_caps},\"weight\":${pr.test_only_cap_weight}}}}"
+
+    "{\"schema_version\":${r.schema_version},\"root\":${json_escape(r.root)},\"has_workspace\":${r.has_workspace},\"has_lockfile\":${r.has_lockfile},\"signature\":null,\"pressure\":${pressure_json},\"packages\":[${std.text.join(pkg_objs, ",")}]}"
+}
+
+priv fn cursor_str_vec(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let cur: std.json.Cursor = c
+    let out: Vec<str> = []
+    while cur.next_elem()? is .Some(elem) {
+        out.push(elem.as_str()?)
+    }
+    out
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn caps_as_names(caps: [Cap]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in caps { out.push(cap_name(c)) }
+    out
+}
+
+/// Verifies a saved JSON statement against a freshly recomputed `PressureReport`.
+/// Returns an empty list on exact match, or a list of concrete diffs on mismatch.
+pub fn verify_statement(saved_json: str, actual: PressureReport) -> Vec<str> {
+    let diffs: Vec<str> = []
+    {
+        let root: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(saved_json))
+        let exp_pressure: u64 = root.field("pressure")?.field("total_pressure")?.as_u64()?
+        if exp_pressure != actual.pressure.total_pressure {
+            diffs.push("pressure.total_pressure: statement=${exp_pressure} actual=${actual.pressure.total_pressure}")
+        }
+
+        let pkgs_cur: std.json.Cursor = root.field("packages")?
+        let seen_names: Vec<str> = []
+        while pkgs_cur.next_elem()? is .Some(pcur) {
+            let name: str = pcur.field("name")?.as_str()?
+            seen_names.push(name.clone())
+            let exp_omitted: bool = pcur.field("declared_caps_omitted")?.as_bool()?
+            let exp_eff: Vec<str> = cursor_str_vec(pcur.field("effective_caps")?)?
+            let exp_test: Vec<str> = cursor_str_vec(pcur.field("test_caps")?)?
+            let exp_ffi: bool = pcur.field("allow_ffi")?.as_bool()?
+            let exp_cbs: Vec<str> = cursor_str_vec(pcur.field("allow_callbacks")?)?
+
+            let found: bool = false
+            for ap in actual.packages {
+                if ap.name == name {
+                    found = true
+                    if exp_omitted != ap.declared_caps_omitted {
+                        diffs.push("package ${name}: declared_caps_omitted statement=${exp_omitted} actual=${ap.declared_caps_omitted}")
+                    }
+                    let act_eff: Vec<str> = caps_as_names(ap.effective_caps)
+                    if !str_vec_eq(exp_eff, act_eff) {
+                        diffs.push("package ${name}: effective_caps statement=[${std.text.join(exp_eff, ",")}] actual=[${std.text.join(act_eff, ",")}]")
+                    }
+                    let act_test: Vec<str> = caps_as_names(ap.test_caps)
+                    if !str_vec_eq(exp_test, act_test) {
+                        diffs.push("package ${name}: test_caps statement=[${std.text.join(exp_test, ",")}] actual=[${std.text.join(act_test, ",")}]")
+                    }
+                    if exp_ffi != ap.allow_ffi {
+                        diffs.push("package ${name}: allow_ffi statement=${exp_ffi} actual=${ap.allow_ffi}")
+                    }
+                    if !str_vec_eq(exp_cbs, ap.allow_callbacks) {
+                        diffs.push("package ${name}: allow_callbacks statement=[${std.text.join(exp_cbs, ",")}] actual=[${std.text.join(ap.allow_callbacks, ",")}]")
+                    }
+                }
+            }
+            if !found {
+                diffs.push("package ${name}: present in statement, missing in workspace")
+            }
+        }
+        for ap in actual.packages {
+            if !seen_names.contains(ap.name) {
+                diffs.push("package ${ap.name}: present in workspace, missing in statement")
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => {
+            diffs.push("invalid_statement_json: could not parse saved statement")
+        }
+    }
+    diffs
+}

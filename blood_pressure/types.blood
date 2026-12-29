@@ -1,0 +1,140 @@
+namespace blood_pressure
+
+/// The 10 host capabilities recognized by Blood v0.0.26 (`docs/guide/packages.md`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Cap {
+    Fs,
+    Net,
+    Process,
+    Env,
+    Stdio,
+    Tty,
+    Clock,
+    Random,
+    Db,
+    Scheduler,
+}
+
+pub fn all_caps() -> Vec<Cap> {
+    [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+}
+
+pub fn cap_name(c: Cap) -> str {
+    match c {
+        .Fs => "Fs",
+        .Net => "Net",
+        .Process => "Process",
+        .Env => "Env",
+        .Stdio => "Stdio",
+        .Tty => "Tty",
+        .Clock => "Clock",
+        .Random => "Random",
+        .Db => "Db",
+        .Scheduler => "Scheduler",
+    }
+}
+
+pub fn parse_cap(raw: str) -> Option<Cap> {
+    let s: str = if raw.starts_with(".") { raw[1..raw.len()].clone() } else { raw.clone() }
+    match s {
+        "Fs" => .Some(.Fs),
+        "Net" => .Some(.Net),
+        "Process" => .Some(.Process),
+        "Env" => .Some(.Env),
+        "Stdio" => .Some(.Stdio),
+        "Tty" => .Some(.Tty),
+        "Clock" => .Some(.Clock),
+        "Random" => .Some(.Random),
+        "Db" => .Some(.Db),
+        "Scheduler" => .Some(.Scheduler),
+        _ => .None,
+    }
+}
+
+@derive(Eq)
+pub struct DepSpec {
+    pub name: str,
+    pub has_source: bool,
+    pub has_caps: bool,
+    pub caps: Vec<Cap>,
+    pub allow_ffi: bool,
+    pub allow_callbacks: Vec<str>,
+    pub is_test_dep: bool,
+}
+
+@derive(Eq)
+pub struct GrantSpec {
+    pub via: Vec<str>,
+    pub caps: Vec<Cap>,
+    pub allow_ffi: bool,
+    pub allow_callbacks: Vec<str>,
+}
+
+@derive(Eq)
+pub struct PackageManifest {
+    pub name: str,
+    pub rel_path: str,
+    pub is_locked_external: bool,
+    pub has_caps: bool,
+    pub declared_caps: Vec<Cap>,
+    pub has_test_caps: bool,
+    pub test_caps: Vec<Cap>,
+    pub has_own_ffi: bool,
+    pub deps: Vec<DepSpec>,
+    pub grants: Vec<GrantSpec>,
+}
+
+@derive(Eq)
+pub struct WorkspaceManifest {
+    pub members: Vec<str>,
+    pub grants: Vec<GrantSpec>,
+}
+
+@derive(Eq)
+pub struct CapProvenance {
+    pub cap: Cap,
+    pub via: str,
+}
+
+@derive(Eq)
+pub struct PackageReport {
+    pub name: str,
+    pub origin: str,
+    pub declared_caps_omitted: bool,
+    pub declared_caps: Vec<Cap>,
+    pub test_caps: Vec<Cap>,
+    pub effective_caps: Vec<Cap>,
+    pub cap_via: Vec<CapProvenance>,
+    pub allow_ffi: bool,
+    pub ffi_via: Vec<str>,
+    pub allow_callbacks: Vec<str>,
+    pub callback_via: Vec<str>,
+}
+
+/// Transparent capability-pressure breakdown (NOT a code security score).
+@derive(Eq)
+pub struct PressureBreakdown {
+    pub total_pressure: u64,
+    pub unrestricted_packages: u64,
+    pub unrestricted_weight: u64,
+    pub effective_cap_count: u64,
+    pub effective_cap_weight: u64,
+    pub ffi_packages: u64,
+    pub ffi_weight: u64,
+    pub callback_count: u64,
+    pub callback_weight: u64,
+    pub transitive_grants: u64,
+    pub transitive_grant_weight: u64,
+    pub test_only_caps: u64,
+    pub test_only_cap_weight: u64,
+}
+
+@derive(Eq)
+pub struct PressureReport {
+    pub schema_version: u64,
+    pub root: str,
+    pub has_workspace: bool,
+    pub has_lockfile: bool,
+    pub packages: Vec<PackageReport>,
+    pub pressure: PressureBreakdown,
+}

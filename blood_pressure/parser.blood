@@ -1,0 +1,486 @@
+namespace blood_pressure
+
+/// Simple tokenizer for Blood data literals (`package.blood`, `workspace.blood`, `package.lock`).
+@derive(Eq)
+priv enum Tok {
+    Ident(str),
+    Str(str),
+    DotIdent(str),
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Colon,
+    Comma,
+    Other(u8),
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn tokenize(src: str) -> Vec<Tok> fails { std.Malformed } {
+    let out: Vec<Tok> = []
+    let n: u64 = src.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b: u8 = src.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            continue(i + 1)
+        }
+        // Line comment `// ...`
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            let j: u64 = i + 2
+            while j < n && src.byte(j) != '\n' { j += 1 }
+            continue(j)
+        }
+        if b == '"' {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let j: u64 = i + 1
+            while j < n && src.byte(j) != '"' {
+                if src.byte(j) == '\\' && j + 1 < n {
+                    buf.push_byte(src.byte(j + 1))
+                    j += 2
+                } else {
+                    buf.push_byte(src.byte(j))
+                    j += 1
+                }
+            }
+            let s: str = buf.to_str()?
+            out.push(.Str(s))
+            continue(if j < n { j + 1 } else { j })
+        }
+        if b == '.' && i + 1 < n && is_ident_start(src.byte(i + 1)) {
+            let j: u64 = i + 2
+            while j < n && is_ident_cont(src.byte(j)) { j += 1 }
+            out.push(.DotIdent(src[i..j].clone()))
+            continue(j)
+        }
+        if is_ident_start(b) {
+            let j: u64 = i + 1
+            while j < n && is_ident_cont(src.byte(j)) { j += 1 }
+            out.push(.Ident(src[i..j].clone()))
+            continue(j)
+        }
+        if b == '{' { out.push(.LBrace); continue(i + 1) }
+        if b == '}' { out.push(.RBrace); continue(i + 1) }
+        if b == '[' { out.push(.LBracket); continue(i + 1) }
+        if b == ']' { out.push(.RBracket); continue(i + 1) }
+        if b == ':' { out.push(.Colon); continue(i + 1) }
+        if b == ',' { out.push(.Comma); continue(i + 1) }
+        out.push(.Other(b))
+        continue(i + 1)
+    }
+    out
+}
+
+priv fn skip_value(toks: [Tok], start: u64) -> u64 {
+    let n: u64 = toks.len()
+    if start >= n { return start }
+    let i: u64 = start
+    // Optional leading constructor name before `{ ... }` (e.g. `Ffi { ... }`, `.Git { ... }`, `.Some { ... }`)
+    if toks[i] is .Ident(_) || toks[i] is .DotIdent(_) {
+        i += 1
+        if i < n && (toks[i] is .LBrace || toks[i] is .LBracket) {
+            // fall through to balanced skip
+        } else {
+            return i
+        }
+    }
+    if i < n && (toks[i] is .LBrace || toks[i] is .LBracket) {
+        let depth: u64 = 0
+        while i < n {
+            if toks[i] is .LBrace || toks[i] is .LBracket { depth += 1 }
+            else if toks[i] is .RBrace || toks[i] is .RBracket {
+                depth -= 1
+                i += 1
+                if depth == 0 { return i }
+                continue
+            }
+            i += 1
+        }
+        return i
+    }
+    start + 1
+}
+
+priv fn parse_cap_list(toks: [Tok], start: u64) -> (Vec<Cap>, u64) {
+    let out: Vec<Cap> = []
+    let n: u64 = toks.len()
+    if start >= n || !(toks[start] is .LBracket) {
+        return (out, skip_value(toks, start))
+    }
+    let i: u64 = start + 1
+    while i < n {
+        match toks[i] {
+            .RBracket => return (out, i + 1),
+            .Comma => { i += 1 }
+            .DotIdent(s) => {
+                if parse_cap(s) is .Some(c) && !out.contains(c) {
+                    out.push(c)
+                }
+                i += 1
+            }
+            .Ident(s) => {
+                if parse_cap(s) is .Some(c) && !out.contains(c) {
+                    out.push(c)
+                }
+                i += 1
+            }
+            _ => { i += 1 }
+        }
+    }
+    (out, i)
+}
+
+priv fn parse_str_list(toks: [Tok], start: u64) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let n: u64 = toks.len()
+    if start >= n || !(toks[start] is .LBracket) {
+        return (out, skip_value(toks, start))
+    }
+    let i: u64 = start + 1
+    while i < n {
+        match toks[i] {
+            .RBracket => return (out, i + 1),
+            .Comma => { i += 1 }
+            .Str(s) => {
+                out.push(s.clone())
+                i += 1
+            }
+            _ => { i += 1 }
+        }
+    }
+    (out, i)
+}
+
+priv fn parse_dep_block(toks: [Tok], start: u64, is_test_dep: bool) -> (DepSpec, u64) {
+    let name: str = ""
+    let has_source: bool = false
+    let has_caps: bool = false
+    let caps: Vec<Cap> = []
+    let allow_ffi: bool = false
+    let allow_callbacks: Vec<str> = []
+    let n: u64 = toks.len()
+    let i: u64 = start
+    if i < n && toks[i] is .Ident(_) { i += 1 }
+    if i < n && toks[i] is .LBrace { i += 1 }
+    while i < n {
+        if toks[i] is .RBrace {
+            i += 1
+            break
+        }
+        if toks[i] is .Comma { i += 1; continue }
+        if toks[i] is .Ident(field) && i + 1 < n && toks[i + 1] is .Colon {
+            let val_i: u64 = i + 2
+            match field {
+                "name" => {
+                    if val_i < n && toks[val_i] is .Str(s) { name = s.clone() }
+                    i = skip_value(toks, val_i)
+                }
+                "source" => {
+                    has_source = true
+                    i = skip_value(toks, val_i)
+                }
+                "caps" => {
+                    has_caps = true
+                    let (cs, next_i) = parse_cap_list(toks, val_i)
+                    caps = move cs
+                    i = next_i
+                }
+                "allow_ffi" => {
+                    if val_i < n && toks[val_i] is .Ident(v) && v == "true" { allow_ffi = true }
+                    i = skip_value(toks, val_i)
+                }
+                "allow_callbacks" => {
+                    let (cbs, next_i) = parse_str_list(toks, val_i)
+                    allow_callbacks = move cbs
+                    i = next_i
+                }
+                _ => { i = skip_value(toks, val_i) }
+            }
+        } else {
+            i += 1
+        }
+    }
+    (DepSpec { name, has_source, has_caps, caps, allow_ffi, allow_callbacks, is_test_dep }, i)
+}
+
+priv fn parse_dep_list(toks: [Tok], start: u64, is_test_dep: bool) -> (Vec<DepSpec>, u64) {
+    let out: Vec<DepSpec> = []
+    let n: u64 = toks.len()
+    if start >= n || !(toks[start] is .LBracket) {
+        return (out, skip_value(toks, start))
+    }
+    let i: u64 = start + 1
+    while i < n {
+        if toks[i] is .RBracket { return (out, i + 1) }
+        if toks[i] is .Comma { i += 1; continue }
+        let (d, next_i) = parse_dep_block(toks, i, is_test_dep)
+        if !d.name.is_empty() { out.push(move d) }
+        i = if next_i > i { next_i } else { i + 1 }
+    }
+    (out, i)
+}
+
+priv fn parse_grant_block(toks: [Tok], start: u64) -> (GrantSpec, u64) {
+    let via: Vec<str> = []
+    let caps: Vec<Cap> = []
+    let allow_ffi: bool = false
+    let allow_callbacks: Vec<str> = []
+    let n: u64 = toks.len()
+    let i: u64 = start
+    if i < n && toks[i] is .Ident(_) { i += 1 }
+    if i < n && toks[i] is .LBrace { i += 1 }
+    while i < n {
+        if toks[i] is .RBrace { i += 1; break }
+        if toks[i] is .Comma { i += 1; continue }
+        if toks[i] is .Ident(field) && i + 1 < n && toks[i + 1] is .Colon {
+            let val_i: u64 = i + 2
+            match field {
+                "via" => {
+                    let (vs, next_i) = parse_str_list(toks, val_i)
+                    via = move vs
+                    i = next_i
+                }
+                "caps" => {
+                    let (cs, next_i) = parse_cap_list(toks, val_i)
+                    caps = move cs
+                    i = next_i
+                }
+                "allow_ffi" => {
+                    if val_i < n && toks[val_i] is .Ident(v) && v == "true" { allow_ffi = true }
+                    i = skip_value(toks, val_i)
+                }
+                "allow_callbacks" => {
+                    let (cbs, next_i) = parse_str_list(toks, val_i)
+                    allow_callbacks = move cbs
+                    i = next_i
+                }
+                _ => { i = skip_value(toks, val_i) }
+            }
+        } else {
+            i += 1
+        }
+    }
+    (GrantSpec { via, caps, allow_ffi, allow_callbacks }, i)
+}
+
+priv fn parse_grant_list(toks: [Tok], start: u64) -> (Vec<GrantSpec>, u64) {
+    let out: Vec<GrantSpec> = []
+    let n: u64 = toks.len()
+    if start >= n || !(toks[start] is .LBracket) {
+        return (out, skip_value(toks, start))
+    }
+    let i: u64 = start + 1
+    while i < n {
+        if toks[i] is .RBracket { return (out, i + 1) }
+        if toks[i] is .Comma { i += 1; continue }
+        let (g, next_i) = parse_grant_block(toks, i)
+        if !g.via.is_empty() { out.push(move g) }
+        i = if next_i > i { next_i } else { i + 1 }
+    }
+    (out, i)
+}
+
+/// Parses a `package.blood` manifest.
+pub fn parse_package_manifest(src: str, rel_path: str) -> PackageManifest fails { std.Malformed } {
+    let toks: Vec<Tok> = tokenize(src)?
+    let n: u64 = toks.len()
+    let i: u64 = 0
+    while i < n && !(toks[i] is .LBrace) { i += 1 }
+    if i >= n { fail std.Malformed { at: 0 } }
+    i += 1
+
+    let name: str = ""
+    let has_caps: bool = false
+    let declared_caps: Vec<Cap> = []
+    let has_test_caps: bool = false
+    let test_caps: Vec<Cap> = []
+    let has_own_ffi: bool = false
+    let deps: Vec<DepSpec> = []
+    let grants: Vec<GrantSpec> = []
+
+    while i < n {
+        if toks[i] is .RBrace { break }
+        if toks[i] is .Comma { i += 1; continue }
+        if toks[i] is .Ident(field) && i + 1 < n && toks[i + 1] is .Colon {
+            let val_i: u64 = i + 2
+            match field {
+                "name" => {
+                    if val_i < n && toks[val_i] is .Str(s) { name = s.clone() }
+                    i = skip_value(toks, val_i)
+                }
+                "caps" => {
+                    has_caps = true
+                    let (cs, next_i) = parse_cap_list(toks, val_i)
+                    declared_caps = move cs
+                    i = next_i
+                }
+                "test_caps" => {
+                    has_test_caps = true
+                    let (cs, next_i) = parse_cap_list(toks, val_i)
+                    test_caps = move cs
+                    i = next_i
+                }
+                "ffi" => {
+                    let is_none: bool = val_i < n && toks[val_i] is .DotIdent(v) && v == ".None"
+                    if !is_none { has_own_ffi = true }
+                    i = skip_value(toks, val_i)
+                }
+                "deps" => {
+                    let (ds, next_i) = parse_dep_list(toks, val_i, false)
+                    for d in ds { deps.push(d.clone()) }
+                    i = next_i
+                }
+                "test_deps" => {
+                    let (ds, next_i) = parse_dep_list(toks, val_i, true)
+                    for d in ds { deps.push(d.clone()) }
+                    i = next_i
+                }
+                "grants" => {
+                    let (gs, next_i) = parse_grant_list(toks, val_i)
+                    grants = move gs
+                    i = next_i
+                }
+                _ => { i = skip_value(toks, val_i) }
+            }
+        } else {
+            i += 1
+        }
+    }
+    if name.is_empty() { fail std.Malformed { at: 0 } }
+    PackageManifest {
+        name,
+        rel_path: rel_path.clone(),
+        is_locked_external: false,
+        has_caps,
+        declared_caps,
+        has_test_caps,
+        test_caps,
+        has_own_ffi,
+        deps,
+        grants,
+    }
+}
+
+/// Parses a `workspace.blood` manifest.
+pub fn parse_workspace_manifest(src: str) -> WorkspaceManifest fails { std.Malformed } {
+    let toks: Vec<Tok> = tokenize(src)?
+    let n: u64 = toks.len()
+    let i: u64 = 0
+    while i < n && !(toks[i] is .LBrace) { i += 1 }
+    if i >= n { fail std.Malformed { at: 0 } }
+    i += 1
+
+    let members: Vec<str> = []
+    let grants: Vec<GrantSpec> = []
+
+    while i < n {
+        if toks[i] is .RBrace { break }
+        if toks[i] is .Comma { i += 1; continue }
+        if toks[i] is .Ident(field) && i + 1 < n && toks[i + 1] is .Colon {
+            let val_i: u64 = i + 2
+            match field {
+                "members" => {
+                    let (ms, next_i) = parse_str_list(toks, val_i)
+                    members = move ms
+                    i = next_i
+                }
+                "grants" => {
+                    let (gs, next_i) = parse_grant_list(toks, val_i)
+                    grants = move gs
+                    i = next_i
+                }
+                _ => { i = skip_value(toks, val_i) }
+            }
+        } else {
+            i += 1
+        }
+    }
+    WorkspaceManifest { members, grants }
+}
+
+/// Parses a `package.lock` file into locked external `PackageManifest` entries.
+pub fn parse_package_lock(src: str) -> Vec<PackageManifest> fails { std.Malformed } {
+    let toks: Vec<Tok> = tokenize(src)?
+    let n: u64 = toks.len()
+    let i: u64 = 0
+    while i < n && !(toks[i] is .LBrace) { i += 1 }
+    if i >= n { fail std.Malformed { at: 0 } }
+    i += 1
+
+    let out: Vec<PackageManifest> = []
+    while i < n {
+        if toks[i] is .RBrace { break }
+        if toks[i] is .Ident(field) && field == "deps" && i + 1 < n && toks[i + 1] is .Colon {
+            let val_i: u64 = i + 2
+            if val_i < n && toks[val_i] is .LBracket {
+                let j: u64 = val_i + 1
+                while j < n {
+                    if toks[j] is .RBracket { j += 1; break }
+                    if toks[j] is .Comma { j += 1; continue }
+                    let (m, next_j) = parse_locked_dep(toks, j)
+                    if !m.name.is_empty() { out.push(move m) }
+                    j = if next_j > j { next_j } else { j + 1 }
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_locked_dep(toks: [Tok], start: u64) -> (PackageManifest, u64) {
+    let name: str = ""
+    let has_caps: bool = true
+    let caps: Vec<Cap> = []
+    let has_own_ffi: bool = false
+    let n: u64 = toks.len()
+    let i: u64 = start
+    if i < n && toks[i] is .Ident(_) { i += 1 }
+    if i < n && toks[i] is .LBrace { i += 1 }
+    while i < n {
+        if toks[i] is .RBrace { i += 1; break }
+        if toks[i] is .Comma { i += 1; continue }
+        if toks[i] is .Ident(field) && i + 1 < n && toks[i + 1] is .Colon {
+            let val_i: u64 = i + 2
+            match field {
+                "name" => {
+                    if val_i < n && toks[val_i] is .Str(s) { name = s.clone() }
+                    i = skip_value(toks, val_i)
+                }
+                "caps" => {
+                    let (cs, next_i) = parse_cap_list(toks, val_i)
+                    caps = move cs
+                    i = next_i
+                }
+                "allow_ffi" => {
+                    if val_i < n && toks[val_i] is .Ident(v) && v == "true" { has_own_ffi = true }
+                    i = skip_value(toks, val_i)
+                }
+                _ => { i = skip_value(toks, val_i) }
+            }
+        } else {
+            i += 1
+        }
+    }
+    (PackageManifest {
+        name,
+        rel_path: "package.lock",
+        is_locked_external: true,
+        has_caps,
+        declared_caps: caps,
+        has_test_caps: false,
+        test_caps: [],
+        has_own_ffi,
+        deps: [],
+        grants: [],
+    }, i)
+}
